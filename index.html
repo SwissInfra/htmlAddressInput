@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<style>
+  html, body { margin: 0; padding: 0; font-family: Arial, Helvetica, sans-serif; }
+  .wrap { position: relative; width: 100%; }
+  input#addressInput {
+    width: 100%; box-sizing: border-box; padding: 10px 40px 10px 12px; font-size: 15px;
+    border: 1px solid #c7c7c7; border-radius: 4px; outline: none;
+  }
+  input#addressInput:focus { border-color: #4a90e2; }
+  input#addressInput.required-error { border-color: #e02424; border-width: 2px; }
+  .hint.required-error { color: #e02424; }
+  ul#suggestions {
+    list-style: none; margin: 2px 0 0; padding: 0; position: absolute; z-index: 999;
+    width: 100%; box-sizing: border-box; background: #fff; border: 1px solid #d7d7d7;
+    border-radius: 4px; max-height: 220px; overflow-y: auto; box-shadow: 0 4px 10px rgba(0,0,0,0.08);
+    display: none;
+  }
+  ul#suggestions.open { display: block; }
+  ul#suggestions li { padding: 9px 12px; cursor: pointer; font-size: 14px; }
+  ul#suggestions li:hover { background: #f0f6ff; }
+  ul#suggestions li .main { font-weight: 600; color: #222; }
+  ul#suggestions li .secondary { color: #777; font-size: 12px; }
+  .hint { font-size: 12px; color: #999; margin-top: 4px; min-height: 14px; }
+  .clear-btn {
+    position: absolute; right: 8px; top: 8px; border: none; background: transparent;
+    cursor: pointer; font-size: 15px; color: #999; display: none; padding: 4px;
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <input type="text" id="addressInput" placeholder="Adresse eingeben..." autocomplete="off" />
+    <button type="button" class="clear-btn" id="clearBtn">✕</button>
+    <ul id="suggestions"></ul>
+    <div class="hint" id="hint"></div>
+  </div>
+
+<script>
+  const input = document.getElementById('addressInput');
+  const list = document.getElementById('suggestions');
+  const hint = document.getElementById('hint');
+  const clearBtn = document.getElementById('clearBtn');
+
+  let debounceTimer = null;
+  let currentPredictions = [];
+  let sessionToken = null; // eine "Suchsession" = von der ersten Eingabe bis zur Auswahl/Clear
+
+  function newSessionTokenIfNeeded() {
+    if (!sessionToken) {
+      sessionToken = (crypto.randomUUID && crypto.randomUUID())
+        || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    }
+    return sessionToken;
+  }
+
+  function postToVelo(payload) {
+    window.parent.postMessage(payload, '*');
+  }
+
+  function escapeHtml(str) {
+    const div = document.createElement('div');
+    div.textContent = str || '';
+    return div.innerHTML;
+  }
+
+  function renderSuggestions(predictions) {
+    currentPredictions = predictions || [];
+    list.innerHTML = '';
+
+    if (!currentPredictions.length) {
+      list.classList.remove('open');
+      return;
+    }
+
+    currentPredictions.forEach((p, idx) => {
+      const li = document.createElement('li');
+      li.innerHTML =
+        `<div class="main">${escapeHtml(p.mainText)}</div>` +
+        `<div class="secondary">${escapeHtml(p.secondaryText)}</div>`;
+      li.addEventListener('click', () => selectPrediction(idx));
+      list.appendChild(li);
+    });
+
+    list.classList.add('open');
+  }
+
+  function selectPrediction(idx) {
+    const p = currentPredictions[idx];
+    if (!p) return;
+
+    input.value = p.description;
+    list.classList.remove('open');
+    hint.textContent = 'Lade Details...';
+
+    postToVelo({
+      action: 'addressSelected',
+      placeId: p.placeId,
+      description: p.description,
+      sessionToken
+    });
+  }
+
+  input.addEventListener('input', () => {
+    const query = input.value.trim();
+    clearBtn.style.display = query ? 'block' : 'none';
+    hint.textContent = '';
+
+    if (debounceTimer) clearTimeout(debounceTimer);
+
+    if (query.length < 3) {
+      renderSuggestions([]);
+      return;
+    }
+
+    debounceTimer = setTimeout(() => {
+      postToVelo({ action: 'searchAddress', query, sessionToken: newSessionTokenIfNeeded() });
+    }, 300);
+  });
+
+  input.addEventListener('blur', () => {
+    // Kleine Verzögerung, damit ein Klick auf einen Vorschlag noch registriert wird
+    setTimeout(() => list.classList.remove('open'), 150);
+  });
+
+  clearBtn.addEventListener('click', () => {
+    input.value = '';
+    clearBtn.style.display = 'none';
+    renderSuggestions([]);
+    hint.textContent = '';
+    sessionToken = null;
+    postToVelo({ action: 'addressCleared' });
+  });
+
+  window.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || !data.action) return;
+
+    switch (data.action) {
+      case 'suggestions':
+        hint.textContent = (data.predictions && data.predictions.length)
+          ? ''
+          : 'Keine Adresse gefunden.';
+        renderSuggestions(data.predictions);
+        break;
+
+      case 'addressConfirmed':
+        hint.textContent = '';
+        if (data.formatted) input.value = data.formatted;
+        sessionToken = null; // Session abgeschlossen -> nächste Suche bekommt neuen Token
+        break;
+
+      case 'addressRejected':
+        hint.textContent = 'Diese Adresse konnte nicht bestätigt werden.';
+        sessionToken = null;
+        break;
+
+      case 'setValue':
+        // Vorbelegung z.B. beim Laden eines Entwurfs
+        input.value = data.formatted || '';
+        clearBtn.style.display = data.formatted ? 'block' : 'none';
+        break;
+
+      case 'showRequiredError':
+        // NEU: von Velo gesendet, wenn c_uiSettings 'required' verlangt und das Feld leer ist
+        input.classList.add('required-error');
+        hint.classList.add('required-error');
+        hint.textContent = 'Pflichtfeld – bitte Adresse angeben.';
+        break;
+
+      case 'clearRequiredError':
+        // NEU: Gegenstück zu 'showRequiredError'
+        input.classList.remove('required-error');
+        hint.classList.remove('required-error');
+        if (hint.textContent === 'Pflichtfeld – bitte Adresse angeben.') hint.textContent = '';
+        break;
+
+      default:
+        break;
+    }
+  });
+
+  // Nach jedem (Neu-)Laden melden: Wix lädt HTML-Elemente in einer Multistate-Box
+  // beim Statewechsel neu, dabei geht die angezeigte Adresse verloren. Die Seite
+  // antwortet mit setValue (N-Outdooranlass-Gesuch.js, public/requestForm.js).
+  postToVelo({ action: 'ready' });
+</script>
+</body>
+</html>
